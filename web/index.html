@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Closest Second Wins — Base</title>
+<style>
+:root{--bg:#0a0f1e;--card:#111a30;--line:#22335c;--txt:#eef2ff;--mut:#93a4c7;--acc:#0052ff;--acc2:#3d7bff;--ok:#2ecc8f}
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:radial-gradient(900px 500px at 80% -10%,#12306e,transparent),var(--bg);color:var(--txt)}
+.wrap{max-width:880px;margin:0 auto;padding:28px 18px 60px}
+header{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
+h1{font-size:30px;margin:0;letter-spacing:-.5px}h1 span{color:var(--acc2)}
+.sub{color:var(--mut);margin:6px 0 0;max-width:560px;line-height:1.5}
+.badge{display:inline-block;border:1px solid var(--line);border-radius:999px;padding:3px 10px;font-size:12px;color:var(--mut);margin-top:10px}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-top:24px}@media(max-width:700px){.grid{grid-template-columns:1fr}}
+.card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:20px}
+.card h2{margin:0 0 4px;font-size:17px}.card p{color:var(--mut);font-size:13.5px;line-height:1.55;margin:0 0 14px}
+label{display:block;font-size:12px;color:var(--mut);margin:12px 0 5px;text-transform:uppercase;letter-spacing:.6px}
+input,select{width:100%;background:#0b1428;border:1px solid var(--line);color:var(--txt);border-radius:10px;padding:11px 12px;font-size:15px}
+button{background:var(--acc);color:#fff;border:0;border-radius:10px;padding:12px 18px;font-size:15px;font-weight:600;cursor:pointer;width:100%;margin-top:16px}
+button:hover{background:var(--acc2)}button:disabled{opacity:.45;cursor:not-allowed}
+button.ghost{background:transparent;border:1px solid var(--line);color:var(--txt);width:auto;margin:0}
+.row{display:flex;gap:10px}.row>*{flex:1}
+#status{margin-top:18px;background:#0b1428;border:1px solid var(--line);border-radius:12px;padding:14px 16px;font-size:13.5px;color:var(--mut);white-space:pre-wrap;word-break:break-all;line-height:1.6}
+#status b{color:var(--ok)}a{color:var(--acc2)}
+.clock{font-variant-numeric:tabular-nums;font-size:15px;color:var(--txt)}
+footer{margin-top:34px;color:var(--mut);font-size:13px;display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px}
+</style></head><body><div class="wrap">
+<header><div><h1>Closest <span>Second</span> Wins</h1>
+<p class="sub">Guess the secret time of day — to the millisecond. Closest guess takes the whole pot. Built for Base after Denim: 200ms blocks, BaseTime clock, commit–reveal so nobody can copy your guess.</p>
+<span class="badge">Base Sepolia testnet · Duel &amp; Open · min bid 0.01 ETH</span>
+<span class="badge clock" id="clock">BaseTime —</span></div>
+<button class="ghost" id="connect">Connect wallet</button></header>
+
+<div class="grid">
+<section class="card"><h2>1 · Create a round</h2>
+<p>You commit to a secret target time before anyone joins — it cannot move afterwards. Duel is 2 players, Open up to 20. Your own bid amounts, tie goes to a tie-breaker leg for the same pot.</p>
+<label>Secret target (HH:MM:SS.mmm)</label><input id="target" value="12:00:00.400">
+<label>Mode</label><select id="mode"><option value="2">Duel — 2 players</option><option value="5">Open — up to 5</option><option value="20">Open — up to 20</option></select>
+<div class="row"><div><label>Join window (min)</label><input id="joinMin" type="number" value="60"></div>
+<div><label>Reveal window (min)</label><input id="revealMin" type="number" value="60"></div></div>
+<button id="create" disabled>Create round</button></section>
+
+<section class="card"><h2>2 · Join &amp; play</h2>
+<p>Your guess is committed as a hash with your bid — revealed only after joining closes. Closest to the secret wins everything; if you don't reveal, your bid stays in the pot.</p>
+<label>Round ID</label><input id="roundId" type="number" placeholder="e.g. 1">
+<label>Your guess (HH:MM:SS.mmm)</label><input id="guess" value="12:00:00.200">
+<label>Your bid (ETH, min 0.01)</label><input id="bid" type="number" step="0.001" value="0.01">
+<button id="join" disabled>Join with bid</button>
+<div class="row"><button id="reveal" disabled>Reveal</button><button id="settle" disabled>Settle</button></div>
+<button id="info" disabled>Round status</button></section>
+</div>
+
+<div id="status">Connect a wallet on Base Sepolia to play. Every transaction carries the app Builder Code (ERC-8021) so Base attributes the activity to this app.</div>
+<footer><span>Built by Joshua.</span><span>Commit–reveal · BaseTime ms deadlines · tie-breaker, same pot</span></footer>
+</div>
+<script type="module">
+import { createPublicClient, createWalletClient, custom, http, parseEther, keccak256, toHex } from "https://esm.sh/viem@2.58.13";
+import { baseSepolia } from "https://esm.sh/viem@2.58.13/chains";
+import { Attribution } from "https://esm.sh/ox@1.10.7/erc8021";
+
+// Set at deploy time (see ../STATE.md). Empty = app refuses to send txs,
+// so no transaction ever goes out without the real Builder Code.
+const CONFIG = { contract: "0x155034772197e6af54f823fbc6a4fd7431cd7b30", builderCode: "bc_bjxb2qxl" };
+const ABI = [
+ {type:"function",name:"nextRoundId",inputs:[],outputs:[{type:"uint256"}],stateMutability:"view"},
+ {type:"function",name:"playerCount",inputs:[{type:"uint256"}],outputs:[{type:"uint256"}],stateMutability:"view"},
+ {type:"function",name:"computeCommitment",inputs:[{type:"uint256"},{type:"uint256"},{type:"uint256"},{type:"uint32"},{type:"uint256"},{type:"bytes32"}],outputs:[{type:"bytes32"}],stateMutability:"pure"},
+ {type:"function",name:"computeSecretCommitment",inputs:[{type:"uint256"},{type:"uint256"},{type:"uint32"},{type:"bytes32"}],outputs:[{type:"bytes32"}],stateMutability:"pure"},
+ {type:"function",name:"createRound",inputs:[{type:"bytes32"},{type:"uint256"},{type:"uint256"},{type:"uint256"}],outputs:[{type:"uint256"}],stateMutability:"nonpayable"},
+ {type:"function",name:"join",inputs:[{type:"uint256"},{type:"bytes32"}],outputs:[],stateMutability:"payable"},
+ {type:"function",name:"revealSecret",inputs:[{type:"uint256"},{type:"uint32"},{type:"bytes32"}],outputs:[],stateMutability:"nonpayable"},
+ {type:"function",name:"revealGuess",inputs:[{type:"uint256"},{type:"uint32"},{type:"bytes32"}],outputs:[],stateMutability:"nonpayable"},
+ {type:"function",name:"settle",inputs:[{type:"uint256"}],outputs:[],stateMutability:"nonpayable"},
+ {type:"function",name:"getRound",inputs:[{type:"uint256"}],outputs:[{type:"address"},{type:"uint8"},{type:"uint256"},{type:"uint256"},{type:"uint256"},{type:"uint256"},{type:"uint256"},{type:"bool"},{type:"address"}],stateMutability:"view"},
+ {type:"function",name:"networkInfo",inputs:[],outputs:[{type:"uint256"},{type:"uint256"},{type:"uint256"},{type:"uint256"},{type:"uint16"}],stateMutability:"view"},
+];
+const $ = (id) => document.getElementById(id);
+const say = (m) => { $("status").innerHTML = m; };
+const pub = createPublicClient({ chain: baseSepolia, transport: http("https://sepolia.base.org") });
+let wallet, account;
+const parseTime = (s) => { const m = /^(\d{1,2}):(\d{2}):(\d{2})(?:\.(\d{1,3}))?$/.exec(s.trim()); if (!m) throw new Error("Time must be HH:MM:SS.mmm");
+  const ms = ((+m[1])*3600 + (+m[2])*60 + (+m[3]))*1000 + +(m[4]||"0").padEnd(3,"0");
+  if (ms >= 86400000) throw new Error("Time of day out of range"); return ms; };
+const saltFor = (k) => { let s = localStorage.getItem("csw:"+k); if (!s) { s = keccak256(toHex(crypto.randomUUID())); localStorage.setItem("csw:"+k, s); } return s; };
+async function tick(){ try { const i = await pub.readContract({address:CONFIG.contract||"0x4200000000000000000000000000000000000030",abi:ABI,functionName:"networkInfo"}).catch(()=>null);
+  if (i) $("clock").textContent = "BaseTime " + new Date(Number(i[3])).toISOString().slice(11,23) + " UTC · block " + i[1];
+  else { const b = await pub.getBlock(); $("clock").textContent = "Base Sepolia block " + b.number; } } catch {} }
+tick(); setInterval(tick, 2000);
+
+$("connect").onclick = async () => {
+  if (!window.ethereum) return say("No wallet found — install a browser wallet, then reload.");
+  if (!CONFIG.contract || !CONFIG.builderCode) return say("<b>Not deployed yet.</b> Contract address + Builder Code are set in CONFIG at deploy time; the app will not send transactions without them.");
+  const [addr] = await window.ethereum.request({ method: "eth_requestAccounts" });
+  await window.ethereum.request({ method: "wallet_switchEthereumChain", params: [{ chainId: "0x14a34" }] }).catch(()=>{});
+  account = addr;
+  // viem wallet client with ERC-8021 dataSuffix: every write carries the Builder Code.
+  wallet = createWalletClient({ account, chain: baseSepolia, transport: custom(window.ethereum),
+    dataSuffix: Attribution.toDataSuffix({ codes: [CONFIG.builderCode] }) });
+  $("connect").textContent = addr.slice(0,6) + "…" + addr.slice(-4);
+  for (const id of ["create","join","reveal","settle","info"]) $(id).disabled = false;
+  say("<b>Connected</b> " + addr + " on Base Sepolia. Builder Code " + CONFIG.builderCode + " attached to every transaction.");
+};
+const send = async (label, fn) => { try { say(label + " — confirm in your wallet…"); const hash = await fn();
+  say(label + " sent: <a target=_blank href=https://sepolia.basescan.org/tx/" + hash + ">" + hash + "</a> — check input data ends with the 8021 Builder Code suffix.");
+  await pub.waitForTransactionReceipt({ hash }); say("<b>" + label + " confirmed.</b> <a target=_blank href=https://sepolia.basescan.org/tx/" + hash + ">" + hash + "</a>"); }
+  catch (e) { say(label + " failed: " + (e.shortMessage || e.message)); } };
+
+$("create").onclick = async () => {
+  const target = parseTime($("target").value);
+  const id = await pub.readContract({ address: CONFIG.contract, abi: ABI, functionName: "nextRoundId" });
+  localStorage.setItem("csw:target:"+id, target);
+  const sc = await pub.readContract({ address: CONFIG.contract, abi: ABI, functionName: "computeSecretCommitment", args: [id, 0n, target, saltFor("secret:"+id)] });
+  await send("Create round " + id, () => wallet.writeContract({ address: CONFIG.contract, abi: ABI, functionName: "createRound",
+    args: [sc, BigInt($("mode").value), BigInt($("joinMin").value)*60n, BigInt($("revealMin").value)*60n] }));
+  $("roundId").value = id;
+};
+$("join").onclick = async () => {
+  const id = BigInt($("roundId").value), guess = parseTime($("guess").value), bid = parseEther($("bid").value);
+  localStorage.setItem("csw:guess:"+id+":"+account, guess);
+  const idx = await pub.readContract({ address: CONFIG.contract, abi: ABI, functionName: "playerCount", args: [id] });
+  const c = await pub.readContract({ address: CONFIG.contract, abi: ABI, functionName: "computeCommitment", args: [id, 0n, idx, guess, bid, saltFor("guess:"+id+":"+account)] });
+  await send("Join round " + id, () => wallet.writeContract({ address: CONFIG.contract, abi: ABI, functionName: "join", args: [id, c], value: bid }));
+};
+$("reveal").onclick = async () => {
+  const id = BigInt($("roundId").value);
+  const target = localStorage.getItem("csw:target:"+id);
+  if (target !== null) await send("Reveal secret", () => wallet.writeContract({ address: CONFIG.contract, abi: ABI, functionName: "revealSecret", args: [id, +target, saltFor("secret:"+id)] }));
+  const guess = localStorage.getItem("csw:guess:"+id+":"+account);
+  if (guess !== null) await send("Reveal guess", () => wallet.writeContract({ address: CONFIG.contract, abi: ABI, functionName: "revealGuess", args: [id, +guess, saltFor("guess:"+id+":"+account)] }));
+  if (target === null && guess === null) say("Nothing to reveal from this browser for round " + id + " (salts live in this browser's storage).");
+};
+$("settle").onclick = () => send("Settle", () => wallet.writeContract({ address: CONFIG.contract, abi: ABI, functionName: "settle", args: [BigInt($("roundId").value)] }));
+$("info").onclick = async () => { const r = await pub.readContract({ address: CONFIG.contract, abi: ABI, functionName: "getRound", args: [BigInt($("roundId").value)] });
+  const phases = ["Joining","Revealing","TiePending","Settled","Refunded"];
+  say("Round " + $("roundId").value + ": phase <b>" + phases[r[1]] + "</b> · leg " + r[2] + " · pot " + (Number(r[3])/1e18) + " ETH · winner " + r[8]); };
+</script></body></html>
