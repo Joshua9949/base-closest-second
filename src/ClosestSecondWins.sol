@@ -36,7 +36,9 @@ pragma solidity ^0.8.24;
 /// anyone can trigger a full refund of every bid after the reveal deadline.
 /// A player who does not reveal while others do forfeits their bid to the
 /// pot (that is what makes revealing the dominant move). If a tie-breaker
-/// leg is never started, bids refund after its deadline too.
+/// leg is never started or fails, the tied players split the pot after
+/// its deadline (eliminated players stay eliminated). The creator cannot
+/// join their own round: they know the secret target.
 interface IBaseTime {
     function timestampMs() external view returns (uint256);
     function timestampMillisPart() external view returns (uint16);
@@ -55,9 +57,17 @@ contract ClosestSecondWins {
     ///         block.timestamp * 1000 where the predeploy is absent
     ///         (local tests without a mock, non-Base chains).
     function nowMs() public view returns (uint256) {
-        try baseTime.timestampMs() returns (uint256 ms) {
-            if (ms != 0) return ms;
-        } catch {}
+        // Low-level staticcall, not try/catch: an absent predeploy (no code
+        // at the address) returns empty data and the ABI decode failure is
+        // NOT caught by try/catch, which would brick every round off-Base.
+        if (address(baseTime).code.length > 0) {
+            (bool ok, bytes memory data) =
+                address(baseTime).staticcall(abi.encodeWithSignature("timestampMs()"));
+            if (ok && data.length >= 32) {
+                uint256 ms = abi.decode(data, (uint256));
+                if (ms != 0) return ms;
+            }
+        }
         return block.timestamp * 1000;
     }
 
@@ -102,6 +112,11 @@ contract ClosestSecondWins {
     uint256 public nextRoundId = 1;
     mapping(uint256 => Round) private _rounds;
 
+    /// @notice Payouts that could not be pushed (receiver rejects ETH) are
+    ///         credited here for pull-withdrawal, so one rejecting player
+    ///         can never lock the whole pot or block everyone else's refund.
+    mapping(address => uint256) public pendingWithdrawals;
+
     event RoundCreated(uint256 indexed roundId, address indexed creator, uint256 maxPlayers, uint256 joinDeadline);
     event PlayerJoined(uint256 indexed roundId, uint256 indexed playerIndex, address player, uint256 bid);
     event JoinClosed(uint256 indexed roundId, uint256 playerCount, uint256 pot, uint256 revealDeadline);
@@ -111,6 +126,8 @@ contract ClosestSecondWins {
     event TieBreakerStarted(uint256 indexed roundId, uint256 leg, uint256 joinDeadline);
     event WinnerPaid(uint256 indexed roundId, address indexed winner, uint256 pot);
     event Refunded(uint256 indexed roundId, uint256 pot);
+    event PayoutCredited(address indexed who, uint256 amount);
+    event Withdrawn(address indexed who, uint256 amount);
 
     error BadPhase();
     error NotCreator();
@@ -126,6 +143,7 @@ contract ClosestSecondWins {
     error NotEnoughPlayers();
     error TransferFailed();
     error BadParams();
+    error CreatorCannotJoin();
 
     // ------------------------------------------------------------------
     // Commitment helpers (mirror the OpenVM guest encoding)
@@ -219,6 +237,9 @@ contract ClosestSecondWins {
     function join(uint256 roundId, bytes32 commitment) external payable {
         Round storage r = _rounds[roundId];
         if (r.phase != Phase.Joining || r.leg != 0) revert BadPhase();
+        // The creator knows the secret target; letting them join with an
+        // exact guess would win the pot by construction.
+        if (msg.sender == r.creator) revert CreatorCannotJoin();
         if (nowMs() > r.joinDeadline) revert TooLate();
         if (msg.value < MIN_BID) revert BidTooSmall();
         if (msg.value > type(uint64).max) revert BidTooLarge();
@@ -258,8 +279,10 @@ contract ClosestSecondWins {
         // player who never re-commits forfeits); settle() then pays the
         // sole revealer or refunds if nobody revealed. Never lock the pot.
         r.phase = Phase.Revealing;
-        // leg 0 stashed revealDuration in revealDeadline; later legs set it directly.
-        if (r.leg == 0) r.revealDeadline = nowMs() + r.revealDeadline * 1000;
+        // Every leg stashes revealDuration (seconds) in revealDeadline
+        // until join closes, so a late closeJoin still grants the full
+        // reveal window instead of an already-expired deadline.
+        r.revealDeadline = nowMs() + r.revealDeadline * 1000;
         emit JoinClosed(roundId, r.players.length, r.pot, r.revealDeadline);
     }
 
@@ -352,8 +375,7 @@ contract ClosestSecondWins {
         r.phase = Phase.Settled;
         r.winner = winner;
         r.pot = 0;
-        (bool ok,) = winner.call{value: pot}("");
-        if (!ok) revert TransferFailed();
+        _payOrCredit(winner, pot);
         emit WinnerPaid(roundId, winner, pot);
     }
 
@@ -368,12 +390,13 @@ contract ClosestSecondWins {
         Round storage r = _rounds[roundId];
         if (r.phase != Phase.TiePending) revert BadPhase();
         if (msg.sender != r.creator) revert NotCreator();
+        if (nowMs() > r.revealDeadline) revert TooLate();
         if (joinDuration == 0 || revealDuration == 0) revert BadParams();
         r.leg++;
         r.secretCommitment = secretCommitment;
         r.secretRevealed = false;
         r.joinDeadline = nowMs() + joinDuration * 1000;
-        r.revealDeadline = nowMs() + (joinDuration + revealDuration) * 1000;
+        r.revealDeadline = revealDuration; // seconds, converted at close
         r.phase = Phase.Joining;
         emit TieBreakerStarted(roundId, r.leg, r.joinDeadline);
     }
@@ -405,17 +428,61 @@ contract ClosestSecondWins {
 
     function _refund(uint256 roundId, Round storage r) internal {
         uint256 pot = r.pot;
+        bool tieFailed = r.phase == Phase.TiePending || r.leg > 0;
         r.phase = Phase.Refunded;
         r.pot = 0;
-        for (uint256 i = 0; i < r.players.length; i++) {
-            uint256 bid = r.players[i].bid;
-            if (bid > 0) {
+        if (!tieFailed) {
+            // Leg 0 never produced a result: every bid back.
+            for (uint256 i = 0; i < r.players.length; i++) {
+                uint256 bid = r.players[i].bid;
+                if (bid > 0) {
+                    r.players[i].bid = 0;
+                    _payOrCredit(r.players[i].addr, bid);
+                }
+            }
+        } else {
+            // A tie already eliminated the non-tied players; refunding
+            // their bids would undo the result. The tied (active) players
+            // split the whole pot equally instead.
+            uint256 tied = 0;
+            for (uint256 i = 0; i < r.players.length; i++) {
+                if (r.players[i].active) tied++;
                 r.players[i].bid = 0;
-                (bool ok,) = r.players[i].addr.call{value: bid}("");
-                if (!ok) revert TransferFailed();
+            }
+            if (tied > 0) {
+                uint256 share = pot / tied;
+                uint256 remainder = pot - share * tied;
+                for (uint256 i = 0; i < r.players.length; i++) {
+                    if (!r.players[i].active) continue;
+                    _payOrCredit(r.players[i].addr, share + remainder);
+                    remainder = 0;
+                }
             }
         }
         emit Refunded(roundId, pot);
+    }
+
+    /// @notice Push a payout; if the receiver rejects ETH, credit it for
+    ///         pull-withdrawal instead of reverting (which would lock the
+    ///         pot for everyone). Callers set phase/pot/bid to final values
+    ///         before calling, so re-entry cannot double-pay.
+    function _payOrCredit(address who, uint256 amount) internal {
+        if (amount == 0) return;
+        (bool ok,) = who.call{value: amount}("");
+        if (!ok) {
+            pendingWithdrawals[who] += amount;
+            emit PayoutCredited(who, amount);
+        }
+    }
+
+    /// @notice Withdraw a credited payout (see pendingWithdrawals).
+    function withdraw() external {
+        uint256 amount = pendingWithdrawals[msg.sender];
+        if (amount == 0) revert BadParams();
+        pendingWithdrawals[msg.sender] = 0;
+        (bool ok,) = msg.sender.call{value: amount}("");
+        if (!ok) revert TransferFailed();
+        emit Withdrawn(msg.sender, amount);
     }
 
     // ------------------------------------------------------------------
@@ -433,7 +500,11 @@ contract ClosestSecondWins {
         returns (uint256 chainId, uint256 blockNumber, uint256 timestamp, uint256 timestampMs, uint16 millisPart)
     {
         uint16 part = 0;
-        try baseTime.timestampMillisPart() returns (uint16 v) { part = v; } catch {}
+        if (address(baseTime).code.length > 0) {
+            (bool ok, bytes memory data) =
+                address(baseTime).staticcall(abi.encodeWithSignature("timestampMillisPart()"));
+            if (ok && data.length >= 32) part = abi.decode(data, (uint16));
+        }
         return (block.chainid, block.number, block.timestamp, nowMs(), part);
     }
 
