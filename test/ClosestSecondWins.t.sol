@@ -17,6 +17,13 @@ contract MockBaseTime {
     function timestampMillisPart() external view returns (uint16) { return uint16((ms == 0 ? 0 : ms) % 1000); }
 }
 
+contract Rejecter {
+    ClosestSecondWins game;
+    constructor(address g) { game = ClosestSecondWins(g); }
+    function join(uint256 id, bytes32 c) external payable { game.join{value: msg.value}(id, c); }
+    receive() external payable { revert("no eth"); }
+}
+
 contract ClosestSecondWinsTest {
     MockBaseTime mock;
     Vm constant vm = Vm(0x7109709ECfa91a80626fF3989D68f67F5b1DD12D);
@@ -261,6 +268,74 @@ contract ClosestSecondWinsTest {
         vm.prank(alice);
         vm.expectRevert(ClosestSecondWins.GuessOutOfRange.selector);
         game.revealGuess(id, 86_400_000, saltA); // == MS_PER_DAY, invalid
+    }
+
+    function testCreatorCannotJoinOwnRound() public {
+        uint256 id = _create(43_200_000, 2);
+        bytes32 c = game.computeCommitment(id, 0, 0, 43_200_000, 0.01 ether, saltA);
+        vm.prank(creator);
+        vm.expectRevert(ClosestSecondWins.CreatorCannotJoin.selector);
+        game.join{value: 0.01 ether}(id, c);
+    }
+
+    function testRejectingPlayerCannotBlockRefund() public {
+        Rejecter rej = new Rejecter(address(game));
+        uint256 id = _create(43_200_000, 2);
+        bytes32 cR = game.computeCommitment(id, 0, 0, 43_190_000, 0.01 ether, saltA);
+        rej.join{value: 0.01 ether}(id, cR);
+        _join(id, alice, 1, 43_260_000, 0.01 ether, saltB);
+        vm.warp(block.timestamp + 2 hours); // secret never revealed
+        uint256 aBefore = alice.balance;
+        game.settle(id); // must not revert on the rejecter
+        assertEq(alice.balance - aBefore, 0.01 ether, "alice refunded despite rejecter");
+        assertEq(game.pendingWithdrawals(address(rej)), 0.01 ether, "rejecter credited, not blocking");
+    }
+
+    function testStalledTieSplitsPotAmongTiedOnly() public {
+        uint256 id = _create(43_200_000, 3);
+        _join(id, alice, 0, 43_190_000, 0.01 ether, saltA); // tied
+        _join(id, bob, 1, 43_210_000, 0.01 ether, saltB); // tied
+        _join(id, carol, 2, 40_000_000, 0.01 ether, saltC); // eliminated
+        vm.prank(creator);
+        game.revealSecret(id, 43_200_000, secretSalt);
+        vm.prank(alice);
+        game.revealGuess(id, 43_190_000, saltA);
+        vm.prank(bob);
+        game.revealGuess(id, 43_210_000, saltB);
+        vm.prank(carol);
+        game.revealGuess(id, 40_000_000, saltC);
+        game.settle(id); // tie
+        vm.warp(block.timestamp + 2 days);
+        uint256 aBefore = alice.balance;
+        uint256 bBefore = bob.balance;
+        uint256 cBefore = carol.balance;
+        game.refundStalledTie(id);
+        assertEq(alice.balance - aBefore, 0.015 ether, "tied alice splits pot");
+        assertEq(bob.balance - bBefore, 0.015 ether, "tied bob splits pot");
+        assertEq(carol.balance - cBefore, 0, "eliminated carol not refunded");
+    }
+
+    function testStartTieBreakerAfterDeadlineReverts() public {
+        uint256 id = _create(43_200_000, 2);
+        _join(id, alice, 0, 43_190_000, 0.01 ether, saltA);
+        _join(id, bob, 1, 43_210_000, 0.01 ether, saltB);
+        vm.prank(creator);
+        game.revealSecret(id, 43_200_000, secretSalt);
+        vm.prank(alice);
+        game.revealGuess(id, 43_190_000, saltA);
+        vm.prank(bob);
+        game.revealGuess(id, 43_210_000, saltB);
+        game.settle(id); // tie
+        vm.warp(block.timestamp + 2 days);
+        bytes32 sc2 = game.computeSecretCommitment(id, 1, 50_000_000, secretSalt);
+        vm.prank(creator);
+        vm.expectRevert(ClosestSecondWins.TooLate.selector);
+        game.startTieBreaker(id, sc2, 1 hours, 1 hours);
+    }
+
+    function testNowMsFallbackWithoutPredeploy() public {
+        ClosestSecondWins bare = new ClosestSecondWins(address(0));
+        assertEq(bare.nowMs(), block.timestamp * 1000, "fallback clock, no revert");
     }
 
     function testCommitmentMatchesGuestVector() public view {
