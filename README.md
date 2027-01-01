@@ -11,7 +11,7 @@ goes to a tie-breaker leg for the same pot with no new bid. Commit–reveal
 throughout: the creator commits to the secret target before anyone joins,
 players commit to hashed guesses, everyone reveals, then settle pays the
 unique closest revealer. Non-revealers forfeit; a hidden secret or a
-stalled tie-breaker refunds every bid.
+stalled tie-breaker splits the pot among the tied players (eliminated players stay eliminated). The creator cannot join their own round.
 
 ## Why this is a Denim-native build
 
@@ -47,18 +47,4 @@ refuse to run until the real `bc_...` code is configured.
 - `web/index.html` — static frontend (wallet connect, create/join/reveal/settle, dataSuffix on every write)
 
 Testnet first (Base Sepolia 84532), mainnet (8453) only on Joshua's
-explicit exact-amount approval.
-
-## Live proof — Base Sepolia (2026-12-22)
-
-- Contract: [`0x155034772197e6af54f823fbc6a4fd7431cd7b30`](https://sepolia.basescan.org/address/0x155034772197e6af54f823fbc6a4fd7431cd7b30)
-- Builder Code: `bc_bjxb2qxl` — ERC-8021 suffix verified in the calldata
-  of all 10 transactions (funding + deploy + full Duel round).
-- Duel round 1 settled: target 12:00:00.400, guesses 12:00:00.200 vs
-  12:00:01.000, bids 0.01 ETH each, closest guess won the 0.02 pot.
-  Settle tx: [`0xb57cfbeb…353a`](https://sepolia.basescan.org/tx/0xb57cfbebef469cf27dc547b578eef73808da7d0b82b65ee6658cac2783bb353a)
-- Tests: forge 13/13. Source verified on Sourcify (exact match, chain 84532).
-- Status: **testnet live, mainnet pending** Joshua's exact-amount approval.
-  Dashboard analytics count mainnet only.
-
-Built by Joshua.
+explicit exact-amount approval. See STATE.md.
